@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+data/*
+!data/zap_mcp_fix/
+data/zap_mcp_fix/*
+!data/zap_mcp_fix/mcp-alpha-0.4.0-fixed.zap
+!data/zap_mcp_fix/fix.diff
+!data/zap_mcp_fix/McpHttpMessageHandler.java
+!data/zap_mcp_fix/CheckResponseLength.java
+!data/zap_mcp_fix/README.md
+.env
+.streamlit/secrets.toml
+.oci/
+*.pem

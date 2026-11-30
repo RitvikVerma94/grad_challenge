@@ -1,0 +1,7 @@
+{
+  "endpoint": "https://inference.generativeai.ap-hyderabad-1.oci.oraclecloud.com",
+  "model_id": "ocid1.generativeaimodel.oc1.ap-hyderabad-1.amaaaaaask7dceya5vgh63kn7duemcsc7hhitvnduml4ivx5k3hjqdevrpfa",
+  "compartment_id": "ocid1.compartment.oc1..aaaaaaaakqloyfwdhn3buelfhd27z2irt4vnlxvkt6b5weefcyj5qaj57pfa",
+  "config_file": "~/.oci/config",
+  "profile": "DEFAULT"
+}
