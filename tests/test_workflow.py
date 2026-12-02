@@ -1,326 +1,320 @@
-"""Application tests with synthetic MCP responses; these are not live scans."""
+"""Scope, direct Playwright, API isolation, and real LangChain-runtime tests.
+
+The HTTP fixture acts as a local target/proxy. ZAP responses and model decisions
+are synthetic; these tests do not claim a live ZAP or OCI assessment.
+"""
 import asyncio
 import json
+import select
+import socket
 import tempfile
+import threading
 import time
 import unittest
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
 
 from app import api, storage
-from app.core import belongs_to_run, marked_url, redact, report_html, validate_url
-from app.controller import candidate_urls, validate_choice
-from app.mcp_tools import alert_groups, pending_count
-from app.oci_ai import validate_explanations
+from app.contracts import APICase, AssessmentRequest, validate_request
+from app.core import redact, report_html
+from app.mcp_tools import AssessmentError, history_request, pending_count
 
 
-class TransportTests(unittest.IsolatedAsyncioTestCase):
-    async def test_real_sdk_transport_initializes_with_custom_http_client(self):
-        import httpx
-        from app import mcp_tools
+class Fixture(BaseHTTPRequestHandler):
+    records = []
+    def do_CONNECT(self):
+        host, port = self.path.rsplit(':', 1)
+        if host != '127.0.0.1' or int(port) not in getattr(self.server,'allowed_ports',{self.server.server_port}):
+            self.send_error(403)
+            return
+        with socket.create_connection((host, int(port))) as upstream:
+            self.send_response(200, 'Connection established')
+            self.end_headers()
+            while True:
+                ready, _, _ = select.select([self.connection, upstream], [], [], 5)
+                if not ready:
+                    return
+                for source in ready:
+                    data = source.recv(65536)
+                    if not data:
+                        return
+                    (upstream if source is self.connection else self.connection).sendall(data)
 
-        real_client = httpx.AsyncClient
-        methods = []
+    def do_GET(self):
+        path = urlsplit(self.path).path
+        status, headers = 200, {}
+        if path == '/':
+            body = b'''<html><head><title>Test application</title></head><body>
+            <a href="/about">About</a><button onclick="fetch('/api/items')">Load data</button>
+            <img src="http://127.0.0.1:9/blocked"></body></html>'''
+            headers['Content-Type'] = 'text/html'
+        elif path == '/redirect':
+            status, body = 302, b''
+            headers['Location'] = 'http://127.0.0.1:9/outside'
+        elif path == '/cookie':
+            body = b'{"ok":true}'
+            headers['Set-Cookie'] = 'session=authenticated; Path=/'
+        elif path == '/private':
+            authorised = self.headers.get('Authorization') == 'Bearer fixture-secret' or 'session=authenticated' in self.headers.get('Cookie', '')
+            status = 200 if authorised else 401
+            body = json.dumps({'ok': authorised}).encode()
+        elif path == '/api/items':
+            body = b'{"items":[{"id":1}],"token":"fixture-secret"}'
+        else:
+            body = b'{"ok":true}'
+        self.respond(status, body, headers)
 
-        async def respond(request):
-            self.assertEqual(request.headers.get("Authorization"), "synthetic-key")
-            if request.method != "POST":
-                return httpx.Response(405)
-            message = json.loads(request.content)
-            methods.append(message["method"])
-            if "id" not in message:
-                return httpx.Response(202)
-            if message["method"] == "initialize":
-                result = {"protocolVersion": message["params"]["protocolVersion"],
-                          "capabilities": {"tools": {}},
-                          "serverInfo": {"name": "synthetic-server", "version": "1"}}
-            else:
-                result = {"tools": []}
-            return httpx.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": result})
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get('Content-Length', '0')))
+        self.respond(201, b'{"created":true}', {})
 
-        def client(**kwargs):
-            return real_client(transport=httpx.MockTransport(respond), **kwargs)
+    def respond(self, status, body, headers):
+        request_header = self.requestline+'\r\n'+str(self.headers)
+        response_header = f'HTTP/1.1 {status} Test\r\n'+''.join(f'{k}: {v}\r\n' for k,v in headers.items())
+        self.records.append({'requestHeader': request_header, 'responseHeader': response_header})
+        self.send_response(status)
+        self.send_header('Content-Type', headers.pop('Content-Type', 'application/json'))
+        self.send_header('Content-Length', str(len(body)))
+        for key, value in headers.items():
+            self.send_header(key, value)
+        self.end_headers()
+        self.wfile.write(body)
 
-        with patch.object(mcp_tools.httpx, "AsyncClient", client):
-            async with mcp_tools.connect("http://127.0.0.1:9999/mcp", "synthetic-key") as session:
-                self.assertEqual((await session.list_tools()).tools, [])
-        self.assertIn("initialize", methods)
-        self.assertIn("tools/list", methods)
+    def log_message(self, *args):
+        pass
 
 
-class FakeMCP:
-    def __init__(self, test):
-        self.test = test
-
+class FakeZAP:
     async def list_tools(self):
-        return SimpleNamespace(tools=[SimpleNamespace(name=n, inputSchema={})
-                                     for n in (self.test.code_tool, "zap_get_history")])
+        return SimpleNamespace(tools=[SimpleNamespace(name='zap_get_history', inputSchema={'properties': {'id': {'type':'string'}}})])
 
-    async def call_tool(self, name, arguments):
-        run = storage.get(api.app.state.active_id)
-        if name in ("browser_run_code", "browser_run_code_unsafe") and "const settings" in arguments["code"]:
-            self.test.browsing = True
-            if self.test.hang:
-                await asyncio.sleep(60)
-            if self.test.tool_fails:
-                return SimpleNamespace(isError=True, structuredContent=None, content=[])
-            settings, _ = json.JSONDecoder().raw_decode(arguments["code"].split("const settings = ", 1)[1])
-            value = {"visits": [{"url": url, "status": 200} for url in settings["urls"]],
-                     "blockedOrigins": []}
-            # Exercise the text format actually used by Playwright MCP.
-            return SimpleNamespace(isError=False, structuredContent=None, content=[
-                SimpleNamespace(text="### Result\n" + json.dumps(value) + "\n### Ran Playwright code\n...")])
-        if name == "browser_close":
-            self.test.closed = True
-        value = {
-            "zap_version": {"version": "synthetic-test"},
-            "zap_get_passive_scan_status": "Passive scan: idle\nRecords to scan: 0",
-            "zap_get_history": {
-                "requestHeader": f"GET /?test_run={run['id']} HTTP/1.1\r\nAuthorization: Bearer test-secret\r\nCookie: session=private",
-                "responseHeader": "HTTP/1.1 200 OK\r\nSet-Cookie: session=private",
-            },
-        }.get(name, {})
+    async def call_tool(self, name, arguments=None):
+        if name == 'zap_version':
+            value = 'synthetic-ZAP'
+        elif name == 'zap_get_passive_scan_status':
+            value = 'Passive scan: idle\nRecords to scan: 0'
+        elif name == 'zap_get_history':
+            index = int(arguments['id'])-1
+            if not 0 <= index < len(Fixture.records):
+                return SimpleNamespace(isError=True)
+            value = Fixture.records[index]
+        else:
+            raise AssertionError(name)
         return SimpleNamespace(isError=False, structuredContent=value)
 
     async def read_resource(self, uri):
-        run = storage.get(api.app.state.active_id)
-        url = run["coverage"]["requested_urls"][0]
-        if uri == "zap://sites-tree":
-            value = [{"url": u} for u in run["coverage"]["requested_urls"]] if self.test.traffic else []
-        elif uri == "zap://alerts":
-            value = [] if self.test.clean else [{"alertRef": "100-1", "name": "<script>alert(1)</script>", "risk": "Medium"}]
+        if uri == 'zap://history':
+            value = {'count': len(Fixture.records)}
+        elif uri == 'zap://alerts':
+            value = [{'alertRef':'100-1', 'name':'<script>example</script>', 'risk':'Low'}]
         else:
-            value = [
-                {"url": url, "evidence": "test-secret", "solution": "Add a header", "historyRef": "123"},
-                {"url": marked_url(run["target"], "foreign-run"), "evidence": "unrelated-evidence"},
-                {"url": "http://localhost:9999/?test_run=" + run["id"], "evidence": "foreign-origin"},
-            ]
+            value = [{'historyRef':f'zap://history/{i+1}', 'evidence':'fixture-secret', 'description':'A test observation', 'solution':'Review headers'}
+                     for i,record in enumerate(Fixture.records) if 'X-VAPT-Assessment' in record['requestHeader']]
         return SimpleNamespace(contents=[SimpleNamespace(text=json.dumps(value))])
 
 
+class CoverageModel:
+    """Controlled OCI responses; production still uses the actual OCI adapter."""
+    def with_structured_output(self, schema):
+        self.schema = schema
+        return self
+
+    async def ainvoke(self, messages):
+        candidates = json.loads(messages[-1][1])['candidates']
+        return self.schema(candidate_id=candidates[0]['id'],reason='Cover the highest-priority supplied candidate.')
+
+
 class WorkflowTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = ThreadingHTTPServer(('127.0.0.1', 0), Fixture)
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+        cls.base = f'http://127.0.0.1:{cls.server.server_port}'
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.thread.join()
+
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.data_patch = patch.object(storage, "DATA", Path(self.temp.name))
-        self.data_patch.start()
-        self.clean = self.hang = self.tool_fails = self.closed = self.browsing = False
-        self.traffic = True
-        self.code_tool = "browser_run_code"
-
+        Fixture.records = []
+        self.tmp = tempfile.TemporaryDirectory()
+        self.patches = [patch.object(storage,'DATA',Path(self.tmp.name)),
+                        patch.dict('os.environ', {'ZAP_PROXY_URL':self.base})]
         @asynccontextmanager
-        async def connection(*args):
-            yield FakeMCP(self)
-
-        self.mcp_patch = patch("app.worker.connect", connection)
-        self.mcp_patch.start()
+        async def connect(*args):
+            yield FakeZAP()
+        self.patches.append(patch('app.worker.connect', connect))
+        client=SimpleNamespace(base_client=SimpleNamespace(session=SimpleNamespace(close=lambda:None)))
+        self.patches.append(patch('app.worker.create_model',return_value=(CoverageModel(),client,'synthetic-model')))
+        for item in self.patches:
+            item.start()
         self.client = TestClient(api.app)
         self.client.__enter__()
 
     def tearDown(self):
         self.client.__exit__(None, None, None)
-        self.mcp_patch.stop()
-        self.data_patch.stop()
-        self.temp.cleanup()
+        for item in reversed(self.patches):
+            item.stop()
+        # All resources have stopped before TemporaryDirectory removes its own
+        # verified, explicitly created temporary directory.
+        self.assertEqual(Path(self.tmp.name).resolve().parent, Path(tempfile.gettempdir()).resolve())
+        self.tmp.cleanup()
 
-    def start(self, **changes):
-        body = {"request_id": str(uuid4()), "target": "http://127.0.0.1:8765/",
-                "api_url": "", "authorized": True, "zap_key": "test-secret"}
+    def payload(self, **changes):
+        body = {'request_id':str(uuid4()), 'target':self.base+'/',
+                'api_cases':[{'id':'items', 'url':self.base+'/api/items',
+                              'json_schema':{'type':'object','required':['items']}}],
+                'authorized':True, 'cloud_consent':True, 'headed':False, 'zap_key':'fake-mcp-key',
+                'max_actions':6,'max_requests':40,'replay_attempts':0,'minimisation_attempts':0}
         body.update(changes)
-        response = self.client.post("/assessments", json=body)
-        self.assertEqual(response.status_code, 202, response.text)
-        return response.json()["id"], body
+        return body
 
-    def finished(self, run_id):
-        deadline = time.monotonic() + 8
-        while time.monotonic() < deadline:
-            run = self.client.get(f"/assessments/{run_id}").json()
-            if run["finished_at"] and (storage.DATA / run_id / "report.html").exists():
+    def start(self, body):
+        response = self.client.post('/assessments', json=body)
+        self.assertEqual(response.status_code,202,response.text)
+        return response.json()['id']
+
+    def finish(self, ident, timeout=25):
+        deadline=time.monotonic()+timeout
+        while time.monotonic()<deadline:
+            run=self.client.get('/assessments/'+ident).json()
+            if run['finished_at'] and (storage.DATA/ident/'results.json').is_file():
                 return run
-            time.sleep(.03)
-        self.fail("Assessment did not finish")
+            time.sleep(.05)
+        self.fail('Assessment did not finish')
 
-    def test_findings_are_scoped_redacted_and_exported(self):
-        first, body = self.start()
-        run = self.finished(first)
-        self.assertEqual(run["status"], "completed")
-        self.assertEqual(len(run["findings"]), 1)
-        encoded = json.dumps(run)
-        for forbidden in ("test-secret", "unrelated-evidence", "foreign-origin", "session=private"):
-            self.assertNotIn(forbidden, encoded)
-        report = self.client.get(f"/assessments/{first}/report").text
-        self.assertNotIn("<script>", report)
-        self.assertIn("&lt;script&gt;", report)
-        self.assertEqual(self.client.post("/assessments", json=body).json()["id"], first)
-        second, _ = self.start()
-        second_run = self.finished(second)
-        self.assertNotIn(first, json.dumps(second_run))
-        self.assertTrue(self.closed)
+    def test_combined_oci_execution_redaction_exports_and_idempotence(self):
+        body=self.payload(headers={'Authorization':'Bearer fixture-secret'})
+        ident=self.start(body)
+        run=self.finish(ident,timeout=50)
+        self.assertEqual(run['status'],'completed',run['events'])
+        self.assertTrue(run['coverage']['visits'])
+        self.assertTrue(run['api_results'])
+        self.assertTrue(run['ai']['calls'])
+        self.assertTrue(run['ai']['decisions'])
+        self.assertEqual((run['kind'],run['mode'],run['discovery']),('combined','oci',True))
+        self.assertNotIn('fixture-secret',json.dumps(run))
+        self.assertNotIn('fake-mcp-key',json.dumps(run))
+        self.assertIn('closed',run['cleanup'])
+        self.assertTrue(run['coverage']['zap_observed_urls'])
+        self.assertNotIn('<script>',self.client.get(f'/assessments/{ident}/report').text)
+        self.assertEqual(run,json.loads((storage.DATA/ident/'results.json').read_text()))
+        self.assertEqual(self.client.post('/assessments',json=body).json()['id'],ident)
 
-    def test_no_alerts_is_valid_with_proxy_evidence(self):
-        self.clean = True
-        run = self.finished(self.start()[0])
-        self.assertEqual(run["status"], "completed")
-        self.assertEqual(run["findings"], [])
-        self.assertTrue(run["coverage"]["zap_observed_urls"])
+    def test_alternate_modes_and_removed_switches_are_rejected(self):
+        for removed in ({'kind':'web'},{'kind':'api'},{'kind':'combined'},
+                        {'mode':'deterministic'},{'mode':'oci'},{'discovery':False},{'discovery':True},
+                        {'allowed_buttons':['Load data']}):
+            response=self.client.post('/assessments',json=self.payload(**removed))
+            self.assertEqual(response.status_code,422,response.text)
+        properties=self.client.get('/openapi.json').json()['components']['schemas']['AssessmentRequest']['properties']
+        self.assertFalse({'kind','mode','discovery','allowed_buttons'} & set(properties))
 
-    def test_renamed_playwright_code_tool_is_supported(self):
-        self.code_tool = "browser_run_code_unsafe"
-        run = self.finished(self.start()[0])
-        self.assertEqual(run["status"], "completed")
-        self.assertIn("browser_run_code_unsafe", run["tools"]["Playwright MCP"])
+    def test_scope_consent_and_remote_schema_references_rejected(self):
+        variants=[{'api_cases':[{'id':'outside','url':'http://127.0.0.1:9/'}]},
+                  {'cloud_consent':False},
+                  {'api_cases':[{'id':'remote','url':self.base+'/api/items','json_schema':{'$ref':'https://example.com/schema'}}]},
+                  {'headers':{'Host':'other'}}]
+        for changes in variants:
+            response=self.client.post('/assessments',json=self.payload(**changes))
+            self.assertEqual(response.status_code,400,response.text)
+        for writes in (False,True):
+            body=self.payload(api_cases=[{'id':'write','url':self.base+'/write','method':'POST'}],allow_writes=writes)
+            self.assertEqual(self.client.post('/assessments',json=body).status_code,400)
 
-    def test_oci_controller_selects_extra_visit_and_preserves_findings(self):
-        class Planner:
-            settings = {"model_id": "synthetic-model"}
-            calls = 0
+    def test_unavailable_oci_stops_before_browser_execution(self):
+        with patch('app.worker.create_model',side_effect=AssessmentError('OCI is unavailable.')):
+            run=self.finish(self.start(self.payload()))
+        self.assertEqual(run['status'],'failed')
+        self.assertFalse(run['coverage']['requests'])
+        self.assertFalse(run['ai']['decisions'])
+        self.assertEqual(run['cleanup'],'No Playwright resources were opened')
 
-            def __init__(self, key):
-                pass
+    def test_invalid_oci_selection_stops_without_fixed_execution_fallback(self):
+        class InvalidModel(CoverageModel):
+            async def ainvoke(self,messages):
+                return self.schema(candidate_id='not-a-candidate',reason='Invalid test choice')
+        client=SimpleNamespace(base_client=SimpleNamespace(session=SimpleNamespace(close=lambda:None)))
+        with patch('app.worker.create_model',return_value=(InvalidModel(),client,'synthetic-model')):
+            run=self.finish(self.start(self.payload()),timeout=40)
+        self.assertEqual(run['status'],'failed',run['events'])
+        self.assertEqual(run['ai']['calls'],1)
+        self.assertFalse(run['coverage']['requests'])
+        self.assertFalse(run['ai']['decisions'])
+        self.assertIn('closed',run['cleanup'])
 
-            async def choose(self, visits, candidates, remaining):
-                self.calls += 1
-                return {"action": "visit", "candidate": 0, "reason": "Examine the supplied API response."}
+    def test_deadline_preserves_partial_state(self):
+        from app.worker import execute as execute_worker
+        async def limited(run,*args):
+            run['limits']['seconds']=.05
+            await execute_worker(run,*args)
+        with patch('app.api.execute',limited):
+            run=self.finish(self.start(self.payload()))
+        self.assertEqual(run['status'],'timed_out')
+        self.assertIn('closed',run['cleanup'])
 
-            async def explain(self, findings):
-                self.calls += 1
-                return [{"finding_index": 0, "explanation": "A header may be missing.",
-                         "next_step": "Review the server header configuration."}]
-
-            def close(self):
-                pass
-
-        with patch("app.worker.OciPlanner", Planner):
-            run = self.finished(self.start(mode="oci", cloud_consent=True,
-                                          api_url="http://127.0.0.1:8765/api/items")[0])
-        self.assertEqual(run["status"], "completed")
-        self.assertEqual(len(run["coverage"]["visits"]), 2)
-        self.assertEqual(run["ai"]["calls"], 2)
-        self.assertEqual(run["ai"]["decisions"][0]["url"], "http://127.0.0.1:8765/api/items")
-        self.assertEqual(run["findings"][0]["status"], "Scanner-reported")
-        self.assertEqual(len(run["ai"]["explanations"]), 1)
-
-    def test_oci_requires_cloud_consent(self):
-        _, body = self.start_payload()
-        body["mode"] = "oci"
-        response = self.client.post("/assessments", json=body)
-        self.assertEqual(response.status_code, 400)
-        self.assertFalse(self.browsing)
-
-    def test_dashboard_displays_completed_run_and_reports(self):
+    def test_ui_has_one_workflow_and_submits_without_mode_fields(self):
         from streamlit.testing.v1 import AppTest
-        run_id, _ = self.start()
-        self.finished(run_id)
-
+        from contextlib import contextmanager
+        captured=[]
+        def request(method,path,**kwargs):
+            if method=='POST' and path=='/assessments':
+                captured.append(kwargs['json'])
+            return self.client.request(method,path,**kwargs)
         @contextmanager
-        def api_client(**kwargs):
-            yield SimpleNamespace(request=self.client.request)
-
-        with patch("httpx.Client", api_client):
-            screen = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "ui.py"))
-            screen.session_state["run_id"] = run_id
-            screen.run(timeout=20)
-        self.assertEqual(list(screen.exception), [])
-        self.assertEqual(screen.metric[0].value, "completed")
-        self.assertEqual(len(screen.get("download_button")), 2)
-
-    def test_missing_proxy_traffic_is_failure(self):
-        self.clean = True
-        self.traffic = False
-        run = self.finished(self.start()[0])
-        self.assertEqual(run["status"], "failed")
-        self.assertIn("did not record", json.dumps(run["events"]))
-
-    def test_cancel_reaches_browser_and_preserves_report(self):
-        self.hang = True
-        run_id, _ = self.start()
-        deadline = time.monotonic() + 3
-        while not self.browsing and time.monotonic() < deadline:
-            time.sleep(.01)
-        _, body = self.start_payload()
-        self.assertEqual(self.client.post("/assessments", json=body).status_code, 409)
-        self.client.post(f"/assessments/{run_id}/cancel")
-        run = self.finished(run_id)
-        self.assertEqual(run["status"], "cancelled")
-        self.assertTrue(self.closed)
-
-    def start_payload(self):
-        run_id = str(uuid4())
-        return run_id, {"request_id": run_id, "target": "http://127.0.0.1:8765/", "authorized": True}
-
-    def test_tool_error_is_not_clean_completion(self):
-        self.tool_fails = True
-        run = self.finished(self.start()[0])
-        self.assertEqual(run["status"], "failed")
-        self.assertTrue(self.closed)
-
-    def test_timeout_keeps_partial_coverage(self):
-        async def timeout(*args):
-            raise TimeoutError()
-        with patch("app.worker.wait_passive", timeout):
-            run = self.finished(self.start()[0])
-        self.assertEqual(run["status"], "timed_out")
-        self.assertTrue(run["coverage"]["visits"])
-        self.assertTrue(self.closed)
-
-    def test_scope_and_authorization_rejected(self):
-        for changes in ({"target": "https://example.com/"},
-                        {"api_url": "http://127.0.0.1:9999/"},
-                        {"target": "http://user:pass@localhost/"}):
-            _, body = self.start_payload()
-            body.update(changes)
-            self.assertEqual(self.client.post("/assessments", json=body).status_code, 400)
-        _, body = self.start_payload()
-        body["authorized"] = False
-        self.assertEqual(self.client.post("/assessments", json=body).status_code, 422)
+        def client(**kwargs):
+            yield SimpleNamespace(request=request)
+        with patch('httpx.Client',client):
+            screen=AppTest.from_file(str(Path(__file__).resolve().parents[1]/'ui.py')).run(timeout=20)
+            self.assertFalse(screen.exception)
+            screen.radio[0].set_value('New assessment').run()
+            self.assertFalse(screen.exception)
+            self.assertEqual([r.label for r in screen.radio],['Workspace'])
+            labels=[c.label for c in screen.checkbox]
+            self.assertNotIn('Automatic combined discovery',labels)
+            self.assertFalse(any(i.label=='Permitted button names — one per line' for i in screen.text_area))
+            for checkbox in screen.checkbox:
+                if checkbox.label.startswith(('I am authorised','Allow selected redacted')):
+                    checkbox.set_value(True)
+            screen.button[-1].click().run(timeout=20)
+            self.assertFalse(screen.exception)
+        self.assertTrue(captured)
+        self.assertFalse({'kind','mode','discovery','allowed_buttons','zap_discovery'} & set(captured[0]))
+        # The endpoint receives the same workflow that actual UI submissions use.
+        if self.client.app.state.task:
+            self.client.post('/assessments/'+captured[0]['request_id']+'/cancel')
 
 
-class ParserTests(unittest.TestCase):
-    def test_model_cannot_invent_urls_or_tool_actions(self):
-        candidates = candidate_urls([
-            "http://127.0.0.1:8765/api/items", "http://127.0.0.1:9999/",
-            "http://evil.example/", "http://127.0.0.1:8765/?token=secret"],
-            "http://127.0.0.1:8765/", ["http://127.0.0.1:8765/"])
-        self.assertEqual(candidates, ["http://127.0.0.1:8765/api/items"])
-        for choice in [
-            {"action": "shell", "reason": "Run a command"},
-            {"action": "visit", "candidate": 9, "reason": "Go elsewhere"},
-            {"action": "visit", "candidate": True, "reason": "Invalid index type"},
-            {"action": "finish", "url": "http://evil.example/", "reason": "Extra field"},
-        ]:
-            with self.assertRaises(Exception):
-                validate_choice(choice, candidates)
+class ValidationTests(unittest.TestCase):
+    def test_installed_zap_text_status(self):
+        self.assertEqual(pending_count('Passive scan: running\nRecords to scan: 12'),12)
+        with self.assertRaises(AssessmentError):
+            pending_count('Unavailable')
 
-    def test_model_explanations_cannot_reference_unknown_findings(self):
-        good = {"finding_index": 0, "explanation": "Possible impact", "next_step": "Review configuration"}
-        self.assertEqual(validate_explanations({"explanations": [good]}, 1), [good])
-        for items in ([{**good, "finding_index": 1}], [{**good, "status": "Verified"}], []):
-            with self.assertRaises(Exception):
-                validate_explanations({"explanations": items}, 1)
+    def test_openapi_import_respects_base_path_and_skips_required_parameters(self):
+        body=AssessmentRequest(request_id=uuid4(),target='https://example.com/',authorized=True,cloud_consent=True,
+            openapi={'openapi':'3.0.0','servers':[{'url':'/v1'}],'paths':{
+                '/items':{'get':{'responses':{'200':{}}}},
+                '/items/{id}':{'get':{'responses':{'200':{}}}}}})
+        _,_,cases,notes,_=validate_request(body)
+        self.assertEqual(cases[0].url,'https://example.com/v1/items')
+        self.assertTrue(notes)
 
-    def test_installed_zap_passive_status_text(self):
-        self.assertEqual(pending_count("Passive scan: idle\nRecords to scan: 0"), 0)
-        self.assertEqual(pending_count("Passive scan: running\r\nRecords to scan: 12"), 12)
-        self.assertEqual(pending_count({"recordsToScan": "3"}), 3)
-        with self.assertRaises(Exception):
-            pending_count("Passive scan: unavailable")
-
-    def test_unknown_scanner_schema_is_rejected(self):
-        with self.assertRaises(Exception):
-            alert_groups({"unexpected": "schema"})
-        with self.assertRaises(Exception):
-            pending_count({"unexpected": 0})
-
-    def test_scope_marker_and_secret_redaction(self):
-        target = validate_url("http://127.0.0.1:8765/")
-        self.assertTrue(belongs_to_run(marked_url(target, "abc"), target, "abc"))
-        self.assertFalse(belongs_to_run(marked_url(target, "other"), target, "abc"))
-        self.assertNotIn("abc123", redact("GET /?access_token=abc123 HTTP/1.1"))
+    def test_header_parser_and_report_escape(self):
+        method,path,headers=history_request('GET /private HTTP/1.1\r\nHost: example.com\r\nX-VAPT-Assessment: abc\r\n')
+        self.assertEqual((method,path,headers['x-vapt-assessment']),('GET','/private','abc'))
+        self.assertNotIn('my-secret',redact('Authorization: Bearer my-secret'))
 
 
-if __name__ == "__main__":
+if __name__=='__main__':
     unittest.main()

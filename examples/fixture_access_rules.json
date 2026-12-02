@@ -1,0 +1,14 @@
+[
+  {
+    "id": "private-note-owner",
+    "url": "http://127.0.0.1:8765/api/notes/1",
+    "owner": "owner",
+    "allowed": [
+      "owner"
+    ],
+    "denied": [
+      "other",
+      "anonymous"
+    ]
+  }
+]

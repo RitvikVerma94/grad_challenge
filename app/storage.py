@@ -30,12 +30,21 @@ def connection():
 def initialize():
     with connection() as db:
         db.execute("CREATE TABLE IF NOT EXISTS assessments (id TEXT PRIMARY KEY, document TEXT NOT NULL)")
+        db.execute('''CREATE TABLE IF NOT EXISTS discovery_records (
+            assessment_id TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL,
+            document TEXT NOT NULL, PRIMARY KEY(assessment_id,kind,id))''')
 
 
 def save(run):
     with connection() as db:
         db.execute("INSERT OR REPLACE INTO assessments VALUES (?, ?)",
                    (run["id"], json.dumps(run)))
+        for kind, records in run.get('discovery_data', {}).items():
+            if isinstance(records, list):
+                for record in records:
+                    if isinstance(record, dict) and 'id' in record:
+                        db.execute('INSERT OR REPLACE INTO discovery_records VALUES (?,?,?,?)',
+                                   (run['id'], kind, record['id'], json.dumps(record)))
 
 
 def get(run_id):

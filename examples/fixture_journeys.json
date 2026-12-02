@@ -1,0 +1,30 @@
+[
+  {
+    "id": "create-note",
+    "identity": "owner",
+    "url": "http://127.0.0.1:8765/notes",
+    "fields": {
+      "#note-extra": "Unnecessary local label",
+      "#note-title": "Disposable assessment item"
+    },
+    "submit": "#save-note",
+    "writes": [
+      {
+        "method": "POST",
+        "url": "http://127.0.0.1:8765/api/notes"
+      }
+    ],
+    "expected_selector": "#save-result",
+    "expected_text": "Disposable assessment item",
+    "disposable_data": true,
+    "capture_url": "http://127.0.0.1:8765/api/notes",
+    "cleanup": [
+      {
+        "id": "remove-note",
+        "url": "http://127.0.0.1:8765/api/notes/{resource_id}",
+        "method": "DELETE",
+        "expected_status": 200
+      }
+    ]
+  }
+]

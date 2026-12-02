@@ -1,16 +1,17 @@
-"""Local API. Run with one uvicorn worker; the MCP servers are shared resources."""
+"""Local API, persistent assessment state, and one job at a time."""
 import asyncio
+import hashlib
+import json
 import os
 from contextlib import asynccontextmanager
-from typing import Literal
 from uuid import UUID
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import HTMLResponse, JSONResponse
-from pydantic import BaseModel, SecretStr
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
 from app import storage
-from app.core import LIMITATIONS, marked_url, origin, report_html, validate_url
+from app.contracts import AssessmentRequest, validate_request, identity_secret_values
+from app.core import redact, report_html
 from app.worker import execute
 
 
@@ -21,139 +22,166 @@ async def lifespan(app):
     app.state.active_id = None
     app.state.cancel_requested = False
     for run in storage.recent():
-        if run["status"] in {"queued", "running"}:
-            run["status"] = "failed"
-            run["phase"] = "interrupted"
-            run["finished_at"] = storage.now()
-            run["events"].append({"time": storage.now(), "phase": "interrupted",
-                                  "message": "Backend stopped. Restart the MCP servers before retrying."})
+        if run['status'] in {'queued', 'running'}:
+            run.update(status='failed', phase='interrupted', finished_at=storage.now())
+            run['events'].append({'time': storage.now(), 'phase': 'interrupted', 'message': 'Backend stopped; this assessment was interrupted.'})
+            if run.get('discovery'):
+                for candidate in run.get('discovery_data',{}).get('queue',[]):
+                    if candidate['status']=='running':
+                        candidate['status']='inconclusive'
+                run['limitations'].append('Interrupted write journeys may require manual data cleanup. Saved checkpoints do not automatically replay in-flight actions.')
             storage.save(run)
             storage.export(run)
     yield
     if app.state.task and not app.state.task.done():
         app.state.task.cancel()
-        await app.state.task
+        try:
+            await app.state.task
+        except asyncio.CancelledError:
+            pass
 
 
-app = FastAPI(title="Local VAPT assessment", lifespan=lifespan)
+app = FastAPI(title='Application Assurance', lifespan=lifespan)
 
 
-class AssessmentRequest(BaseModel):
-    request_id: UUID
-    target: str
-    api_url: str = ""
-    authorized: Literal[True]
-    zap_key: SecretStr = SecretStr("")
-    mode: Literal["deterministic", "oci"] = "deterministic"
-    cloud_consent: bool = False
-
-
-def load(run_id: UUID):
+def load(run_id):
     run = storage.get(str(run_id))
     if run is None:
-        raise HTTPException(404, "Assessment not found")
+        raise HTTPException(404, 'Assessment not found')
     return run
 
 
 def task_finished(task, run_id):
-    # Handle a stop/shutdown that arrived before the coroutine's first step.
     if task.cancelled():
         run = storage.get(run_id)
-        if run and run["status"] == "queued":
-            run.update(status="cancelled", phase="cancelled", finished_at=storage.now(),
-                       cleanup="No browser context was opened")
+        if run and run['status'] == 'queued':
+            run.update(status='cancelled', phase='cancelled', finished_at=storage.now(), cleanup='No resources were opened')
             storage.save(run)
             storage.export(run)
     else:
-        task.exception()  # Retrieve unexpected persistence errors from the task.
+        task.exception()
 
 
-@app.get("/health")
+@app.get('/health')
 async def health():
-    return {"status": "ok", "modes": ["deterministic", "oci"]}
+    return {'status': 'ok', 'version': 4, 'execution': 'oci-discovery',
+            'playwright': 'direct', 'workflow':'langgraph', 'discovery':True}
 
 
-@app.get("/assessments")
+@app.get('/assessments')
 async def assessments():
-    return [{k: run[k] for k in ("id", "target", "status", "started_at")}
+    return [{k: run.get(k) for k in ('id', 'target', 'status', 'started_at', 'mode', 'kind')} |
+            {'findings': len(run['findings']), 'api_tests': len(run.get('api_results', []))}
             for run in storage.recent()]
 
 
-@app.post("/assessments", status_code=202)
+@app.post('/assessments', status_code=202)
 async def start(body: AssessmentRequest):
     run_id = str(body.request_id)
+    # Secrets do not enter the saved request or its identity fingerprint.
+    public_input = body.model_dump(mode='json', exclude={'zap_key', 'headers', 'identities'})
+    public_input['identities'] = [i.model_dump(mode='json', exclude={'headers', 'fields'}) for i in body.identities]
+    fingerprint = hashlib.sha256(json.dumps(public_input, sort_keys=True).encode()).hexdigest()
     previous = storage.get(run_id)
     if previous:
-        if (previous["target"] != body.target or previous["api_url"] != body.api_url
-                or previous["mode"] != body.mode):
-            raise HTTPException(409, "This request ID was already used for a different target.")
-        return {"id": run_id}
-    if body.mode == "oci" and not body.cloud_consent:
-        raise HTTPException(400, "Confirm that redacted lab observations may be sent to OCI.")
+        if previous.get('request_fingerprint') != fingerprint:
+            raise HTTPException(409, 'This request ID was already used for different assessment settings.')
+        return {'id': run_id}
     if app.state.task and not app.state.task.done():
-        raise HTTPException(409, "An assessment is already running.")
-    if app.state.active_id:
-        previous = storage.get(app.state.active_id)
-        if previous and previous["cleanup"].startswith("Cleanup failed"):
-            raise HTTPException(409, "Restart the MCP servers and backend after failed browser cleanup.")
+        raise HTTPException(409, 'An assessment is already running.')
+    if app.state.active_id and load(app.state.active_id)['cleanup'].startswith('Cleanup failed'):
+        raise HTTPException(409, 'Restart the backend after failed Playwright cleanup.')
     try:
-        target = validate_url(body.target)
-        urls = [target]
-        if body.api_url:
-            api_url = validate_url(body.api_url)
-            if origin(api_url) != origin(target):
-                raise ValueError("The API URL must have the same origin as the target.")
-            if api_url not in urls:
-                urls.append(api_url)
-    except ValueError as exc:
-        raise HTTPException(400, str(exc)) from None
-    if body.mode == "oci":
-        urls = [target]  # OCI decides whether the optional API or discovered links add coverage.
+        target, scopes, cases, notes, headers = validate_request(body)
+    except Exception as exc:
+        message = str(exc) if isinstance(exc, ValueError) else 'Invalid API test, JSON schema, or OpenAPI document.'
+        raise HTTPException(400, message) from None
     run = {
-        "id": run_id, "target": target, "api_url": body.api_url, "urls": urls,
-        "scope": "Same origin as target; local HTTP lab only",
-        "status": "queued", "phase": "queued", "mode": body.mode,
-        "started_at": storage.now(), "finished_at": None, "duration_seconds": None,
-        "tools": {}, "events": [], "findings": [], "http_evidence": {},
-        "coverage": {"requested_urls": [marked_url(u, run_id) for u in urls],
-                     "visits": [], "zap_observed_urls": [], "blocked_origins": []},
-        "limitations": list(LIMITATIONS), "cleanup": "Not started",
+        'id': run_id, 'request_fingerprint': fingerprint, 'target': target,
+        'goal': body.goal, 'kind': 'combined', 'mode': 'oci', 'execution_engine': 'langgraph-oci-discovery',
+        'discovery': True,
+        'allow_writes': body.allow_writes,
+        'discovery_settings': {
+            'identities': public_input['identities'],
+            'journeys': [j.model_dump() for j in body.journeys],
+            'access_rules': [r.model_dump() for r in body.access_rules],
+            'excluded_paths': body.excluded_paths, 'traces': body.traces,
+            'max_states': body.max_states,
+            'max_depth': body.max_depth, 'replay_attempts': body.replay_attempts,
+            'minimisation_attempts': body.minimisation_attempts,
+            'generated_examples': body.generated_examples,
+        },
+        'discovery_data': {k: [] for k in ('states', 'edges', 'operations', 'queue', 'assertions', 'replays', 'resources', 'adapters')},
+        'allowed_origins': scopes,
+        'api_cases': [c.model_dump() for c in cases],
+        'header_names': list(headers), 'headed': body.headed, 'screenshots': body.screenshots,
+        'limits': {'actions': body.max_actions, 'requests': body.max_requests, 'seconds': body.timeout_seconds},
+        'status': 'queued', 'phase': 'queued', 'started_at': storage.now(), 'finished_at': None,
+        'duration_seconds': None, 'tools': {}, 'events': [], 'findings': [], 'api_results': [],
+        'http_evidence': {}, 'artifacts': [], 'cleanup': 'Not started',
+        'ai': {'decisions': [], 'summary': '', 'calls': 0},
+        'coverage': {'visits': [], 'requests': [], 'blocked_requests': [], 'zap_observed_urls': []},
+        'limitations': [
+            'Base-URL discovery is bounded, not exhaustive. Coverage states are independent dimensions.',
+            'Only configured disposable-data write journeys and exact login requests are permitted.',
+            'Unknown form values, ambiguous controls, redirects and unsupported login flows remain blocked.',
+            'Observed API examples are smoke observations, not inferred business contracts.',
+            'An identity login requires its configured success selector; arbitrary SSO/MFA is not automated.',
+            'Replay restores browser identities and declared prerequisites, not arbitrary server state.',
+            'Traces contain unredacted application data and may contain credentials; they remain local and opt-in.',
+            'ZAP scanner findings remain scanner-reported; replay classification applies to executable assertions.',
+            'Independent ZAP crawlers are disabled unless a policy-enforcing transport adapter is available.',
+            'Exploration is capped at 180 requests to retain bounded ZAP correlation and cleanup headroom.',
+        ] + notes,
     }
-    if body.mode == "oci":
-        run["limitations"][0] = "OCI chooses up to two extra visits; all actions are validated locally."
-        run["limitations"][2] = "Coverage includes the initial page and any selected same-origin candidates."
-        run["limitations"].append("Redacted observations and up to 20 findings are sent to OCI; explanations are advisory.")
-        run["limitations"].append("An OCI request already sent may finish after cancellation; no later tool actions execute.")
-        run["ai"] = {"decisions": [], "explanations": [], "calls": 0}
-    storage.save(run)
-    key = body.zap_key.get_secret_value() or os.getenv("ZAP_MCP_KEY", "")
+    key = body.zap_key.get_secret_value() or os.getenv('ZAP_MCP_KEY', '')
+    secrets = [key] + list(headers.values())
+    secrets += [value.split(' ', 1)[-1] for value in headers.values() if value.lower().startswith('bearer ')]
+    for identity in body.identities:
+        secrets.extend(identity_secret_values(identity.model_dump()))
+    storage.save(redact(run, secrets))
     app.state.active_id = run_id
     app.state.cancel_requested = False
-    app.state.task = asyncio.create_task(execute(run, key))
+    private = {'identities': [{**i.model_dump(exclude={'headers','fields'}),
+                              'headers': {k:v.get_secret_value() for k,v in i.headers.items()},
+                              'fields': {k:v.get_secret_value() for k,v in i.fields.items()}} for i in body.identities],
+               'openapi': body.openapi}
+    app.state.task = asyncio.create_task(execute(run, key, headers, private))
     app.state.task.add_done_callback(lambda task: task_finished(task, run_id))
-    return {"id": run_id}
+    return {'id': run_id}
 
 
-@app.get("/assessments/{run_id}")
+@app.get('/assessments/{run_id}')
 async def assessment(run_id: UUID):
     return load(run_id)
 
 
-@app.post("/assessments/{run_id}/cancel")
+@app.post('/assessments/{run_id}/cancel')
 async def cancel(run_id: UUID):
     run = load(run_id)
-    if (app.state.active_id == str(run_id) and app.state.task and
-            not app.state.task.done() and not app.state.cancel_requested):
+    if app.state.active_id == str(run_id) and app.state.task and not app.state.task.done() and not app.state.cancel_requested:
         app.state.cancel_requested = True
         app.state.task.cancel()
-        return {"status": "cancellation requested"}
-    return {"status": run["status"]}
+        return {'status': 'cancellation requested'}
+    return {'status': run['status']}
 
 
-@app.get("/assessments/{run_id}/report")
-async def report(run_id: UUID, format: Literal["html", "json"] = "html"):
+@app.get('/assessments/{run_id}/report')
+async def report(run_id: UUID, format: str = 'html'):
     run = load(run_id)
-    headers = {"Content-Disposition": f'attachment; filename="assessment-{run_id}.{format}"'}
-    if format == "json":
-        return JSONResponse(run, headers=headers)
-    return HTMLResponse(report_html(run), headers=headers)
+    if format not in {'html', 'json'}:
+        raise HTTPException(400, 'Choose html or json')
+    headers = {'Content-Disposition': f'attachment; filename="assessment-{run_id}.{format}"'}
+    return JSONResponse(run, headers=headers) if format == 'json' else HTMLResponse(report_html(run), headers=headers)
+
+
+@app.get('/assessments/{run_id}/evidence/{name}')
+async def evidence(run_id: UUID, name: str):
+    run = load(run_id)
+    if name not in {item['name'] for item in run.get('artifacts', [])} or '/' in name or '\\' in name:
+        raise HTTPException(404, 'Evidence not found')
+    path = storage.DATA / str(run_id) / 'evidence' / name
+    if not path.is_file():
+        raise HTTPException(404, 'Evidence file not found')
+    return FileResponse(path, media_type='application/zip' if name.endswith('.zip') else 'image/png',
+                        headers={'Cache-Control': 'no-store'}, filename=name)
