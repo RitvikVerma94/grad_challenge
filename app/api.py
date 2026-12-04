@@ -4,10 +4,12 @@ import hashlib
 import json
 import os
 from contextlib import asynccontextmanager
+from pathlib import Path
 from uuid import UUID
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 
 from app import storage
 from app.contracts import AssessmentRequest, validate_request, identity_secret_values
@@ -64,7 +66,8 @@ def task_finished(task, run_id):
 
 @app.get('/health')
 async def health():
-    return {'status': 'ok', 'version': 4, 'execution': 'oci-discovery',
+    return {'status': 'ok', 'version': 5, 'execution': 'oci-discovery',
+            'assessment_types': ['browser', 'api', 'combined'],
             'playwright': 'direct', 'workflow':'langgraph', 'discovery':True}
 
 
@@ -98,7 +101,8 @@ async def start(body: AssessmentRequest):
         raise HTTPException(400, message) from None
     run = {
         'id': run_id, 'request_fingerprint': fingerprint, 'target': target,
-        'goal': body.goal, 'kind': 'combined', 'mode': 'oci', 'execution_engine': 'langgraph-oci-discovery',
+        'goal': body.goal, 'assessment_type': body.assessment_type, 'kind': body.assessment_type,
+        'mode': 'oci', 'execution_engine': 'langgraph-oci-discovery',
         'discovery': True,
         'allow_writes': body.allow_writes,
         'discovery_settings': {
@@ -118,7 +122,7 @@ async def start(body: AssessmentRequest):
         'limits': {'actions': body.max_actions, 'requests': body.max_requests, 'seconds': body.timeout_seconds},
         'status': 'queued', 'phase': 'queued', 'started_at': storage.now(), 'finished_at': None,
         'duration_seconds': None, 'tools': {}, 'events': [], 'findings': [], 'api_results': [],
-        'http_evidence': {}, 'artifacts': [], 'cleanup': 'Not started',
+        'http_evidence': {}, 'artifacts': [], 'diagnostics': [], 'cleanup': 'Not started',
         'ai': {'decisions': [], 'summary': '', 'calls': 0},
         'coverage': {'visits': [], 'requests': [], 'blocked_requests': [], 'zap_observed_urls': []},
         'limitations': [
@@ -185,3 +189,18 @@ async def evidence(run_id: UUID, name: str):
         raise HTTPException(404, 'Evidence file not found')
     return FileResponse(path, media_type='application/zip' if name.endswith('.zip') else 'image/png',
                         headers={'Cache-Control': 'no-store'}, filename=name)
+
+
+# React uses hash navigation, so the existing API paths stay unchanged.
+FRONTEND = Path(__file__).resolve().parents[1] / 'frontend' / 'dist'
+
+
+@app.get('/', include_in_schema=False)
+async def dashboard():
+    index = FRONTEND / 'index.html'
+    if not index.is_file():
+        return HTMLResponse('<h1>Build the dashboard first</h1><p>In the frontend directory, run npm ci, then npm run build. The assessment API is available.</p>', status_code=503)
+    return FileResponse(index, headers={'Cache-Control': 'no-cache'})
+
+
+app.mount('/assets', StaticFiles(directory=FRONTEND / 'assets', check_dir=False), name='frontend-assets')

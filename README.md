@@ -7,7 +7,7 @@ The included application is a resettable validation fixture, not the only target
 ## Architecture
 
 ```text
-Streamlit → FastAPI → one background worker → explicit LangGraph workflow
+React → FastAPI → one background worker → explicit LangGraph workflow
                                                 ↓
                           discover → prioritise → OCI choice → execute
                               ↑                           ↓
@@ -19,15 +19,29 @@ Streamlit → FastAPI → one background worker → explicit LangGraph workflow
 - **Direct Playwright Python** discovers controls, navigates, fills configured
   forms, creates isolated identity sessions, captures traffic and executes APIs.
 - **LangGraph** controls the workflow. OCI selects only from a bounded list of
-  structured candidates. Priority rules build the shortlist; OCI must choose
+  structured candidates. A local scheduler balances task categories and identities,
+  then favours older waiting tasks within the least-served groups. OCI must choose
   the action. Invalid or unavailable OCI decisions stop the assessment. The model
   cannot supply JavaScript, arbitrary tools, selectors or request bodies.
 - **SQLite** persists application states, action edges, API operations, the queue,
   assertions, replay attempts, resource cleanup and evidence references. Separate
   LangGraph checkpoints contain only workflow cursor data, not credentials/DOM.
 - **Schemathesis** generates bounded positive examples for supported read-only
-  OpenAPI operations, including query and path parameters. Generation is offline;
+  OpenAPI operations, including query and path parameters. Schema-checked scalar
+  query mutations add boundary and negative cases. Generation is offline;
   all requests go through the same Playwright policy gate and ZAP proxy.
+- Generated positive/boundary cases use documented successful responses.
+  Negative query cases use explicit documented 400/422 rejection responses.
+  Missing rejection contracts or authentication-blocked generated checks are
+  inconclusive, not passes or scanner findings. Generated writes remain disabled.
+- Browser journeys use condition-based Playwright assertions. JavaScript errors,
+  console errors, blocked/failed requests and HTTP error responses are bounded,
+  redacted diagnostics associated with identity, action and phase. Diagnostics
+  are supporting evidence; timing alone does not prove causation or test failure.
+  Diagnostics are capped at 200 records per assessment and shown in a separate tab.
+  Generation is capped at 30 total cases, with up to the configured example count
+  per category and supported operation. Negative mutations currently target scalar
+  query parameters; they do not fuzz credentials, request bodies or write methods.
 - **ZAP MCP** supplies passive findings correlated to this run's history using
   `X-VAPT-Assessment`. No query-string markers are added.
 - HTML/JSON reports retain coverage, assertions, replay classifications and
@@ -35,11 +49,16 @@ Streamlit → FastAPI → one background worker → explicit LangGraph workflow
 
 ## Install and start on Windows
 
-From this project directory, using Python 3.12+ and installed Google Chrome:
+From this project directory, using Python 3.12+, Node.js 22.12+ (or 24+), npm,
+and installed Google Chrome:
 
 ```cmd
 py -m venv .venv
 .venv\Scripts\python.exe -m pip install -r requirements.txt
+cd frontend
+npm ci
+npm run build
+cd ..
 ```
 
 If the corporate VPN blocks PyPI, install packages using an approved network
@@ -53,7 +72,8 @@ Keep ZAP running with its proxy and MCP add-on enabled. Defaults:
 | ZAP proxy | `http://127.0.0.1:8080` |
 | ZAP MCP | `http://127.0.0.1:8282` |
 | Backend | `http://127.0.0.1:8001` |
-| Dashboard | `http://127.0.0.1:8501` |
+| Dashboard (built React, served by FastAPI) | `http://127.0.0.1:8001/` |
+| Dashboard during frontend development | `http://127.0.0.1:8501/` |
 
 Use a separate terminal for each command:
 
@@ -65,19 +85,51 @@ Use a separate terminal for each command:
 .venv\Scripts\python.exe -m uvicorn app.api:app --host 127.0.0.1 --port 8001 --no-access-log
 ```
 
+Open **http://127.0.0.1:8001/**. FastAPI serves the built React dashboard and the
+existing assessment APIs. No separate frontend server is needed for normal use.
+Rebuild with `npm run build` from `frontend/` after changing the UI.
+
+For frontend development, keep the backend running and use a separate terminal:
+
 ```cmd
-.venv\Scripts\python.exe -m streamlit run ui.py --server.address 127.0.0.1 --server.port 8501 --server.headless true
+cd frontend
+npm run dev
 ```
+
+Open **http://127.0.0.1:8501/** for automatic UI updates. Vite proxies assessment,
+health, evidence and report requests to the backend. Set `VAPT_API_URL` in that
+terminal if the backend uses a different address; no browser-side keys are needed.
+`npm run preview` also supports that proxy for checking a production build locally.
 
 The fixture is optional. **No Playwright MCP/npm server is needed.** Stop each
 terminal with Ctrl+C. Stop a running assessment through the dashboard first so
 its disposable-data cleanup can run. On backend restart, interrupted assessments
 are marked interrupted; in-flight writes are never automatically resumed.
 
-Enter the ZAP **MCP key** under sidebar → Local connection, or set `ZAP_MCP_KEY`
+Enter the ZAP **MCP key** under the header’s Local connection, or set `ZAP_MCP_KEY`
 locally before starting the backend. Do not commit it. `ZAP_PROXY_URL`,
-`ZAP_MCP_URL`, `VAPT_API_URL`, `VAPT_DATA_DIR` and `PLAYWRIGHT_CHANNEL` override
-local defaults. The default browser channel is `chrome`.
+`ZAP_MCP_URL`, `VAPT_DATA_DIR` and `PLAYWRIGHT_CHANNEL` override local backend
+defaults. The default browser channel is `chrome`.
+
+The React UI offers Overview, Browser assessment, API assessment and Combined
+assessment navigation. Browser assessments explore pages and configured form
+journeys, observing API traffic without scheduling standalone API checks. API
+assessments use Playwright's HTTP request contexts without launching a browser;
+provide endpoints, access rules or a specification, or the base URL receives a
+read-only smoke check. API identities use tokens/headers, not browser form login.
+Combined assessments retain browser/API discovery and correlation together.
+Results open directly
+from history or when a run starts; setup instructions stay in this README rather
+than the customer-facing interface. Existing form sections and result tabs are
+preserved. Its white header, red Oracle vector
+wordmark and rounded cards follow the visual reference at oracle.com. The local
+wordmark is sourced from that site's header; no remote images or fonts are needed.
+It uses ordinary CSS and React state;
+there is no additional UI framework or state-management library. Active results
+poll every two seconds. Passwords, tokens and the ZAP key remain in memory and
+are cleared on reload; they are not written to browser storage. Assessment links
+use hash navigation, so refreshing a selected assessment works on either server.
+Streamlit is no longer required. Existing saved assessments remain readable.
 
 For HTTPS interception, trust the appropriate ZAP CA. Playwright API traffic
 uses Node's certificate store; set `NODE_EXTRA_CA_CERTS` to the trusted CA PEM
@@ -102,11 +154,23 @@ Third-party LangSmith tracing is disabled per workflow.
 
 ## Start an assessment
 
-Choose **New assessment**, enter the base URL, confirm authorisation and OCI
-data consent, then start. Every assessment discovers and tests the website and
-its APIs through the same OCI/LangGraph workflow. There are no web/API, execution
-or automatic-discovery mode switches. Individual API expectations and OpenAPI
-upload remain optional.
+Choose **Browser assessment**, **API assessment** or **Combined assessment**,
+enter the base URL, confirm authorisation and OCI data consent, then start.
+Each uses the OCI/LangGraph workflow with task boundaries enforced for its
+selected assessment type. There is no separate deterministic execution option.
+Forms show only the inputs relevant to that type. Individual API expectations
+and OpenAPI upload remain optional for API and Combined assessments.
+
+Under **Optional API expectations**, set **Number of API expectations** to 0–20.
+Each entry has its own unique test ID, method, full URL, expected status,
+authentication check and optional request body, response schema and timing limit.
+There is no need to write a JSON list to add more APIs. Imported specifications
+and manual entries share the backend's 20-expectation limit. Every assessment
+input has a short description with entry guidance; descriptions are also linked
+to the controls for screen readers.
+Structured text areas display example JSON as placeholder text. Examples are
+never submitted as configured tests; blank optional lists and header objects
+are treated as empty.
 
 The engine discovers visible links, buttons, tabs, menus, dialogs, form fields
 and selects. It automatically exercises conservatively classified read
@@ -180,9 +244,10 @@ Download a trace from **Evidence** and inspect it locally:
 
 ## Budgets and coverage
 
-The main inputs are actions, HTTP requests and total seconds. Defaults are
-30 actions, 150 requests and 300 seconds. Advanced inputs bound states, journey
-depth, replay attempts, minimisation attempts and generated examples.
+Customers do not enter budgets or execution limits in the dashboard. The backend
+uses its existing defaults: 30 actions, 150 requests and 300 seconds, plus bounded
+states, journey depth, replay attempts, minimisation attempts and generated examples.
+These remain service execution limits, not a claim of exhaustive coverage.
 
 Every executor shares scope, credential-destination, exclusion, request and time
 policies. Redirects, WebSockets, service workers and undeclared writes are
@@ -229,7 +294,7 @@ For each form-login identity use login page `/login`, selectors `#username`,
 2. Add `owner` and `other`, then paste
    `examples/fixture_journeys.json` and `examples/fixture_access_rules.json` into
    their JSON fields. Explicitly approve disposable-data writes. Enable local
-   trace retention if wanted. Use 50 actions, 180 requests and 300 seconds.
+   trace retention if wanted. The dashboard uses the service’s default execution limits.
 3. Optionally upload `examples/fixture_openapi.json` to compare schema-assisted
    coverage with discovery alone.
 
@@ -257,11 +322,21 @@ Git; only the patch files are whitelisted under `data/`.
 .venv\Scripts\python.exe -m pip check
 ```
 
-Tests use real Chrome/Playwright against local HTTP fixtures and a recording
+Build React before running the tests. `tests/test_frontend.py` uses real Chrome
+against the built UI and actual FastAPI routes with an isolated temporary database
+and a synthetic assessment worker. It checks form payloads, YAML import,
+credentials, consent, progress, cancellation, history, result tabs and downloads.
+It never calls OCI or ZAP. UI validation screenshots are written under ignored
+`data/frontend-validation/`.
+
+Backend tests use real Chrome/Playwright against local HTTP fixtures and a recording
 proxy. ZAP responses and model choices are test doubles unless an explicit live
 run is reported separately. Tests cover discovery without a schema, generated
 schema inputs, identity isolation, ownership replay, dependency-aware reduction,
-cleanup on cancellation, budgets, credential redaction and the single OCI workflow, including rejection of removed mode parameters.
+cleanup on cancellation, internal limits, credential redaction and OCI planning.
+Assessment-type checks verify browser-only queues, API execution without browser
+launch, API replay and rejection of incompatible inputs. Legacy deterministic
+mode and discovery-switch parameters remain rejected.
 External HTTPS applications, arbitrary SSO, all crawler add-ons and exhaustive
 security coverage are not established by these tests.
 
@@ -278,9 +353,12 @@ Live checks on the included fixture also completed through the dashboard:
 
 | File | Responsibility |
 |---|---|
-| `ui.py`, `.streamlit/config.toml` | Dashboard, inputs, history, coverage and evidence |
+| `frontend/src/App.tsx`, `NewAssessment.tsx`, `Assessment.tsx` | Dashboard navigation, inputs, history, live results, coverage and evidence |
+| `frontend/src/api.ts`, `components.tsx`, `style.css` | Typed API requests, small shared components and Oracle-inspired styling |
+| `frontend/vite.config.ts`, `package-lock.json` | Frontend build, development proxy and reproducible dependency installation |
 | `app/api.py`, `app/contracts.py` | Validated inputs, private credential handoff and job lifecycle |
 | `app/workflow.py` | Explicit LangGraph nodes, scheduler, rules, provisioning and cleanup |
+| `app/scheduler.py` | Fair shortlists and accurate bounded OCI task descriptions |
 | `app/discovery.py` | Shared policy, fingerprints and persistent inventory records |
 | `app/blackbox.py` | Direct discovery, identity sessions, network observations and traces |
 | `app/schema_tests.py` | Offline Schemathesis generation |

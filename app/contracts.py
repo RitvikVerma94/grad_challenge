@@ -76,6 +76,7 @@ class AssessmentRequest(BaseModel):
 
     request_id: UUID
     target: str
+    assessment_type: Literal['browser', 'api', 'combined'] = 'combined'
     goal: str = Field(default="Discover reachable web states and API operations; test supported expectations and report evidence.", max_length=2000)
     allowed_origins: list[str] = Field(default_factory=list, max_length=10)
     api_cases: list[APICase] = Field(default_factory=list, max_length=20)
@@ -139,6 +140,13 @@ def import_openapi(spec, base):
 
 def validate_request(body):
     target = validate_url(body.target)
+    if body.assessment_type == 'browser' and (body.api_cases or body.openapi or body.access_rules):
+        raise ValueError('Browser assessment does not run API expectations, specifications or API access rules. Choose Combined assessment for both.')
+    if body.assessment_type == 'api':
+        if body.journeys or body.allow_writes or body.screenshots or body.traces:
+            raise ValueError('API assessment does not run browser journeys, write workflows, screenshots or browser traces.')
+        if any(identity.login_url for identity in body.identities):
+            raise ValueError('Use bearer-token/header identities for API assessment. Browser form login requires Combined assessment.')
     from urllib.parse import urlsplit
     if any(urlsplit(u).path not in {"", "/"} or urlsplit(u).query or urlsplit(u).fragment
            for u in body.allowed_origins):

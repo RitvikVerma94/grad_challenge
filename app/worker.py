@@ -35,6 +35,7 @@ async def execute(run, key, headers=None, private=None):
     model_client = None
     model = None
     engine = None
+    closed_message = 'Playwright API request contexts and driver closed' if run.get('assessment_type') == 'api' else 'Playwright browser, request contexts and driver closed'
 
     def event(phase, message):
         run['phase'] = phase
@@ -75,9 +76,9 @@ async def execute(run, key, headers=None, private=None):
                             await asyncio.shield(cleanup)
                         except asyncio.CancelledError:
                             await cleanup
-                            run['cleanup'] = 'Playwright browser, request contexts and driver closed'
+                            run['cleanup'] = closed_message
                             raise
-                        run['cleanup'] = 'Playwright browser, request contexts and driver closed'
+                        run['cleanup'] = closed_message
                     except Exception:
                         run['cleanup'] = 'Cleanup failed; restart the backend before another assessment'
                         if run['status'] == 'completed':

@@ -263,36 +263,14 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(run['status'],'timed_out')
         self.assertIn('closed',run['cleanup'])
 
-    def test_ui_has_one_workflow_and_submits_without_mode_fields(self):
-        from streamlit.testing.v1 import AppTest
-        from contextlib import contextmanager
-        captured=[]
-        def request(method,path,**kwargs):
-            if method=='POST' and path=='/assessments':
-                captured.append(kwargs['json'])
-            return self.client.request(method,path,**kwargs)
-        @contextmanager
-        def client(**kwargs):
-            yield SimpleNamespace(request=request)
-        with patch('httpx.Client',client):
-            screen=AppTest.from_file(str(Path(__file__).resolve().parents[1]/'ui.py')).run(timeout=20)
-            self.assertFalse(screen.exception)
-            screen.radio[0].set_value('New assessment').run()
-            self.assertFalse(screen.exception)
-            self.assertEqual([r.label for r in screen.radio],['Workspace'])
-            labels=[c.label for c in screen.checkbox]
-            self.assertNotIn('Automatic combined discovery',labels)
-            self.assertFalse(any(i.label=='Permitted button names — one per line' for i in screen.text_area))
-            for checkbox in screen.checkbox:
-                if checkbox.label.startswith(('I am authorised','Allow selected redacted')):
-                    checkbox.set_value(True)
-            screen.button[-1].click().run(timeout=20)
-            self.assertFalse(screen.exception)
-        self.assertTrue(captured)
-        self.assertFalse({'kind','mode','discovery','allowed_buttons','zap_discovery'} & set(captured[0]))
-        # The endpoint receives the same workflow that actual UI submissions use.
-        if self.client.app.state.task:
-            self.client.post('/assessments/'+captured[0]['request_id']+'/cancel')
+    def test_dashboard_and_existing_api_share_the_backend(self):
+        response = self.client.get('/')
+        self.assertEqual(response.status_code, 200, 'Build the React frontend before running tests.')
+        self.assertIn('Application Assurance', response.text)
+        self.assertIn('/assets/', response.text)
+        self.assertEqual(self.client.get('/health').json()['execution'], 'oci-discovery')
+        self.assertEqual(self.client.get('/assessments').json(), [])
+        self.assertEqual(self.client.get('/assessments/not-a-uuid').status_code, 422)
 
 
 class ValidationTests(unittest.TestCase):

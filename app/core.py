@@ -63,7 +63,7 @@ def report_html(run):
     rows = "".join(
         "<tr>" + "".join(f"<td>{esc(value)}</td>" for value in (
             r["case_id"],r["variant"],r["method"],r["url"],r["status"],
-            f"{r['duration_ms']} ms","OBSERVED" if r.get("expectation_source")=="observed" else ("PASS" if r["passed"] else "FAIL"))) + "</tr>"
+            f"{r['duration_ms']} ms","INCONCLUSIVE" if r.get('outcome')=='inconclusive' or r.get('passed') is None else "OBSERVED" if r.get("expectation_source")=="observed" or r.get('outcome')=='observed' else ("PASS" if r["passed"] else "FAIL"))) + "</tr>"
         for r in api_results)
     findings = "".join(
         f"<article><small>{esc(f['severity'])} · {esc(f['status'])} · {esc(f['source'])}</small>"
@@ -102,10 +102,10 @@ def report_html(run):
         "td{overflow-wrap:anywhere}pre{white-space:pre-wrap;overflow-wrap:anywhere}.stats{margin:20px 0}</style></head><body>"
         f"<header><p>APPLICATION ASSURANCE</p><h1>Assessment report</h1><p>{esc(run['target'])}</p></header>"
         f"<div class='stats'><b>{esc(run['status']).upper()}</b> · {len(run['findings'])} scanner finding instances · "
-        f"{len(api_results)} API tests · {sum(not r['passed'] for r in api_results)} failed API tests<br>"
+        f"{len(api_results)} API tests · {sum(r.get('passed') is False for r in api_results)} failed API tests<br>"
         f"Assessment: {esc(run['id'])} · Mode: {esc(run['mode'])} · Duration: {esc(run.get('duration_seconds'))} seconds</div>"
         "<p>Scanner observations are not confirmed exploits. Zero findings does not establish that an application is secure.</p>"
         + summary_section + discovery_section + "<h2>API test results</h2><table><tr><th>Test</th><th>Variant</th><th>Method</th><th>URL</th><th>HTTP</th><th>Duration</th><th>Result</th></tr>"
-        + rows + "</table><h2>Scanner findings</h2>" + (findings or "<p>No matching scanner findings collected.</p>")
+        + rows + "</table><h2>Browser and request diagnostics</h2><p>Supporting observations; action timing does not establish causation.</p><pre>" + esc(json.dumps(run.get('diagnostics',[]),indent=2)) + "</pre><h2>Scanner findings</h2>" + (findings or "<p>No matching scanner findings collected.</p>")
         + "<h2>Coverage and limitations</h2><ul>" + limitations + "</ul>"
         + "<details><summary>Complete structured evidence and activity</summary><pre>" + raw + "</pre></details></body></html>")

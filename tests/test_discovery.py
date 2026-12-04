@@ -89,6 +89,41 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(response.status_code,200)
         self.assertTrue(response.content.startswith(b'PK'))
 
+    def test_browser_assessment_observes_traffic_without_standalone_api_tests(self):
+        run = self.finish(self.start(self.payload(assessment_type='browser', max_actions=8, max_requests=60)), timeout=60)
+        self.assertEqual(run['status'], 'completed', run['events'])
+        self.assertTrue(run['discovery_data']['states'])
+        self.assertTrue(run['discovery_data']['operations'])
+        self.assertFalse(run['api_results'])
+        self.assertTrue(all(item['kind'] in {'visit','control','form'} for item in run['discovery_data']['queue']))
+
+    def test_api_assessment_uses_http_without_browser_launch_or_dom_discovery(self):
+        body = self.payload(assessment_type='api', max_actions=8, max_requests=40, replay_attempts=1,
+            api_cases=[{'id':'catalog','url':self.base+'/api/catalog?page=1','expected_status':201}])
+        # A browser launch here is a regression even if the API check eventually completes.
+        with patch('playwright.async_api._generated.BrowserType.launch', side_effect=AssertionError('API assessment launched a browser')):
+            run = self.finish(self.start(body), timeout=60)
+        self.assertEqual(run['status'], 'completed', run['events'])
+        self.assertTrue(run['api_results'])
+        self.assertFalse(run['coverage']['visits'])
+        self.assertFalse(run['discovery_data']['states'])
+        self.assertFalse(run['artifacts'])
+        self.assertTrue(all(item['kind'] in {'declared_api','generated_api','api','access'} for item in run['discovery_data']['queue']))
+        self.assertIn('no browser', run['tools']['Playwright'])
+        self.assertTrue(any(item.get('reproducibility') == 'reproduced' for item in run['discovery_data']['assertions']))
+        self.assertIn('closed', run['cleanup'])
+
+    def test_assessment_type_rejects_incompatible_workflows(self):
+        variants = [
+            self.payload(assessment_type='browser', api_cases=[{'id':'catalog','url':self.base+'/api/catalog'}]),
+            self.payload(assessment_type='api', journeys=[self.journey()], identities=[self.identity('alice')], allow_writes=True),
+            self.payload(assessment_type='api', identities=[self.identity('alice')]),
+            self.payload(assessment_type='api', screenshots=True),
+        ]
+        for body in variants:
+            with self.subTest(body_type=body['assessment_type']):
+                self.assertEqual(self.client.post('/assessments', json=body).status_code, 400)
+
     def test_role_comparison_reproduces_and_form_failure_is_minimised_and_cleaned(self):
         body=self.payload(identities=[self.identity('alice'),self.identity('bob')],allow_writes=True,
             journeys=[self.journey()],access_rules=[{'id':'note-owner','url':self.base+'/api/notes/1',

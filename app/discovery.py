@@ -86,7 +86,8 @@ class DiscoveryStore:
             return
         if len(self.data['queue']) >= 1000:
             return
-        self.data['queue'].append({**candidate, 'status': 'unexplored'})
+        self.data['queue'].append({**candidate, 'status': 'unexplored',
+            'enqueued_step': self.run.get('ai', {}).get('calls', 0), 'selected_count': 0})
 
     def inventory(self, identity, method, url, status, content_type, action_id, phase, body=None):
         from app.core import redact

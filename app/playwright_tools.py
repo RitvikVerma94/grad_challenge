@@ -19,6 +19,7 @@ def deny_remote_schema(uri):
 class PlaywrightTools:
     def __init__(self, run, headers, secrets, event):
         self.run, self.secrets, self.event = run, secrets, event
+        self.api_only = run.get('assessment_type', 'combined') == 'api'
         self.auth_origin = canonical_origin(run["api_cases"][0]["url"] if run["api_cases"] else run["target"])
         self.pw = self.browser = self.context = self.page = None
         self.paused = False
@@ -51,6 +52,10 @@ class PlaywrightTools:
         except asyncio.CancelledError:
             self.pw = await startup
             raise
+        if self.api_only:
+            self.context = await self.pw.request.new_context(proxy=self.proxy, timeout=15000)
+            self.run['tools']['Playwright'] = 'Direct Python APIRequestContext (no browser)'
+            return
         self.browser = await self.pw.chromium.launch(
             channel=os.getenv("PLAYWRIGHT_CHANNEL", "chrome"),
             headless=not self.run["headed"], args=["--proxy-bypass-list=<-loopback>"])
@@ -80,7 +85,7 @@ class PlaywrightTools:
 
     async def close(self):
         errors = []
-        for resource, method in [(self.context,"close"),(self.browser,"close"),(self.pw,"stop")]:
+        for resource, method in [(self.context,"dispose" if self.api_only else "close"),(self.browser,"close"),(self.pw,"stop")]:
             if resource is not None:
                 try:
                     await getattr(resource,method)()

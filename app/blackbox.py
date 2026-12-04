@@ -3,6 +3,7 @@ import asyncio
 import json
 import re
 import time
+from playwright.async_api import expect
 
 from app import storage
 from app.contracts import canonical_origin
@@ -46,6 +47,45 @@ class BlackBoxTools(PlaywrightTools):
         self.network = []
         self.budget_error = None
         self.cleanup_permission = None
+        self.inflight_requests = 0
+        self.network_ready = asyncio.Event()
+        self.network_ready.set()
+
+    def diagnostic(self, kind, message, url=None, status=None):
+        if self.paused:
+            return
+        item = redact({'kind': kind, 'message': redact(str(message), self.secrets)[:500], 'url': url,
+            'status': status, 'identity': self.identity, 'action_id': self.action_id, 'phase': self.phase,
+            'correlation': 'Observed during this action or phase; causation is not established.'}, self.secrets)
+        ident = stable_id(item)
+        diagnostics = self.run.setdefault('diagnostics', [])
+        previous = next((entry for entry in diagnostics if entry['id'] == ident), None)
+        if previous:
+            previous['count'] += 1
+        elif len(diagnostics) < 200:
+            diagnostics.append({'id': ident, 'time': storage.now(), 'count': 1, **item})
+            self.event('diagnostic', f'Captured {kind} evidence; this is not automatically a failed assertion.')
+
+    def attach_diagnostics(self):
+        if not self.page:
+            return
+        page = self.page
+        page.on('pageerror', lambda error: self.diagnostic('javascript_error', str(error), page.url))
+        page.on('console', lambda message: self.diagnostic('console_error', message.text, page.url) if message.type == 'error' else None)
+        page.on('requestfailed', lambda request: self.diagnostic('request_failed', request.failure or 'Browser request failed', request.url))
+
+    async def observe_ready(self):
+        if self.page:
+            await self.page.wait_for_load_state('domcontentloaded', timeout=5000)
+            await expect(self.page.locator('body')).to_be_visible(timeout=5000)
+            try:
+                await asyncio.wait_for(self.network_ready.wait(), timeout=1.5)
+            except TimeoutError:
+                pass  # Polling must not prevent a bounded observation.
+
+    def diagnostic_ids(self):
+        return [item['id'] for item in self.run.get('diagnostics', [])
+                if item['action_id'] == self.action_id and item['identity'] == self.identity]
 
     def credential_origins(self):
         config = self.identities[self.identity]
@@ -67,10 +107,11 @@ class BlackBoxTools(PlaywrightTools):
 
     async def start(self):
         await super().start()
+        self.attach_diagnostics()
         await self.start_trace()
 
     async def start_trace(self):
-        if self.context and self.run['discovery_settings']['traces']:
+        if not self.api_only and self.context and self.run['discovery_settings']['traces']:
             await self.context.tracing.start(screenshots=True,snapshots=True,sources=False)
             self.trace_active = True
             self.trace_meta = {'identity':self.identity,'action_id':self.action_id,'phase':self.phase}
@@ -91,20 +132,28 @@ class BlackBoxTools(PlaywrightTools):
         self.paused = True
         await self.stop_trace()
         if self.context:
-            await self.context.close()
+            if self.api_only:
+                await self.context.dispose()
+            else:
+                await self.context.close()
         self.identity = identity
         self.context = self.page = None
-        if self.browser:
+        if self.api_only:
+            self.context = await self.pw.request.new_context(proxy=self.proxy, timeout=15000)
+        elif self.browser:
             self.context = await self.browser.new_context(proxy=self.proxy,service_workers='block',accept_downloads=False)
             await self.context.route_web_socket('**/*',lambda ws:ws.close())
             await self.context.route('**/*',self.route)
             self.page = await self.context.new_page()
             self.page.set_default_timeout(7000)
             self.page.on('dialog',lambda dialog:dialog.dismiss())
+            self.attach_diagnostics()
             await self.start_trace()
         self.paused = False
         config = self.identities[identity]
         if config.get('login_url'):
+            if self.api_only:
+                raise AssessmentError('Browser login is not supported in API-only assessment.')
             if not self.page:
                 raise AssessmentError('The browser session is not ready for login.')
             self.phase = 'login'
@@ -132,6 +181,8 @@ class BlackBoxTools(PlaywrightTools):
         if self.paused:
             await route.abort()
             return
+        self.inflight_requests += 1
+        self.network_ready.clear()
         response = None
         isolated = None
         try:
@@ -154,6 +205,8 @@ class BlackBoxTools(PlaywrightTools):
             else:
                 response = await route.fetch(headers=headers,max_redirects=0,timeout=15000)
             self.record_request(url,request.method,response.status)
+            if response.status >= 400:
+                self.diagnostic('http_error_response', 'HTTP error response observed; it may be expected by the test.', url, response.status)
             content_type = response.headers.get('content-type','')
             if self.active_form and self.active_form.get('capture_url')==url and request.method not in {'GET','HEAD','OPTIONS'}:
                 try:
@@ -182,8 +235,13 @@ class BlackBoxTools(PlaywrightTools):
                 self.budget_error = str(exc)
             self.run['coverage']['blocked_requests'].append(redact({'url':request.url,
                 'reason':str(exc) if isinstance(exc,AssessmentError) else 'Browser request failed.'},self.secrets))
+            self.diagnostic('request_blocked' if isinstance(exc,AssessmentError) else 'request_failed',
+                str(exc) if isinstance(exc,AssessmentError) else 'Browser request failed.', request.url)
             await route.abort()
         finally:
+            self.inflight_requests -= 1
+            if self.inflight_requests == 0:
+                self.network_ready.set()
             # Browser-context responses are released when that context closes.
             # Disposing them from an in-flight route can race cancellation.
             if isolated is not None:
@@ -192,6 +250,7 @@ class BlackBoxTools(PlaywrightTools):
     async def inspect(self):
         if not self.page:
             return None
+        await self.observe_ready()
         controls = await self.page.evaluate(DOM_CONTROLS)
         text = (await self.page.locator('body').inner_text())[:4000]
         text = re.sub(r'\b\d{2}:\d{2}(?::\d{2})?\b','<time>',text)
@@ -201,6 +260,8 @@ class BlackBoxTools(PlaywrightTools):
         return {'id':fingerprint,'identity':self.identity,**safe,'journey':list(self.journey)}
 
     async def perform_step(self, step):
+        if self.api_only:
+            raise AssessmentError('Browser actions are not permitted in API assessment.')
         self.paused = False
         if step['kind']=='visit':
             await self.page.goto(await self.check_url(step['url']),wait_until='domcontentloaded',timeout=15000)
@@ -212,7 +273,7 @@ class BlackBoxTools(PlaywrightTools):
             await self.page.locator(step['selector']).fill(step['value'])
         else:
             raise AssessmentError('Unsupported structured journey step.')
-        await self.page.wait_for_timeout(300)
+        await self.observe_ready()
         if self.budget_error:
             raise BudgetReached(self.budget_error)
 
@@ -223,7 +284,7 @@ class BlackBoxTools(PlaywrightTools):
             await self.perform_step(step)
         self.journey = list(steps)
 
-    async def fetch(self, url, method='GET', body=None, expected=None, source='observed', schema=None, case_id=None, response_schemas=None, max_ms=None):
+    async def fetch(self, url, method='GET', body=None, expected=None, source='observed', schema=None, case_id=None, response_schemas=None, max_ms=None, test_category='standard', expectation_note=None):
         url = await self.check_url(url)
         if method not in {'GET','HEAD','OPTIONS'}:
             permission = self.cleanup_permission
@@ -232,7 +293,7 @@ class BlackBoxTools(PlaywrightTools):
         self.count_request()
         if self.context is None:
             raise AssessmentError('The browser session is not ready for API execution.')
-        client = self.context.request
+        client = self.context if self.api_only else self.context.request
         isolated = None
         if canonical_origin(url) not in self.credential_origins():
             isolated = await self.pw.request.new_context(proxy=self.proxy,timeout=15000)
@@ -249,31 +310,51 @@ class BlackBoxTools(PlaywrightTools):
             except (ValueError,UnicodeError):
                 pass
             self.record_request(url,method,response.status)
+            if response.status >= 400:
+                self.diagnostic('http_error_response', 'HTTP error response observed; it may be expected by the test.', url, response.status)
             operation = self.records.inventory(self.identity,method,url,response.status,response.headers.get('content-type',''),self.action_id,self.phase)
             checks = []
-            if expected is not None:
+            generated = test_category in {'positive', 'boundary', 'negative'}
+            auth_blocked = generated and response.status in {401, 403}
+            if auth_blocked:
+                checks.append({'check':'Input validation available','passed':None,
+                    'source':source,'details':'Authentication or access denied; generated input behaviour is inconclusive.'})
+            elif generated and expected is None:
+                checks.append({'check':'Documented response expectation','passed':None,
+                    'source':source,'details':expectation_note or 'No supported response expectation supplied for this generated case.'})
+            elif expected is not None:
                 checks.append({'check':'HTTP status','expected':expected,'actual':response.status,'passed':response.status in expected,'source':source})
             else:
                 checks.append({'check':'Response observed','actual':response.status,'passed':True,'source':'inferred smoke observation; no business assertion'})
             if response_schemas:
                 schema = response_schemas.get(str(response.status)) or response_schemas.get(f'{response.status//100}XX') or response_schemas.get('default')
-            if schema:
+            if schema and not auth_blocked and not (generated and expected is None):
                 from jsonschema import validators
                 from referencing import Registry
                 from app.playwright_tools import deny_remote_schema
                 errors = list(validators.validator_for(schema)(schema,registry=Registry(retrieve=deny_remote_schema)).iter_errors(parsed))
                 checks.append({'check':'JSON response schema','passed':not errors,'source':source,
                                'details':[e.message[:200] for e in errors[:5]]})
-            if max_ms:
+            if max_ms and not auth_blocked:
                 checks.append({'check':'Response time','passed':elapsed<=max_ms,'expected_ms':max_ms,'actual_ms':elapsed,'source':source})
+            if any(check['passed'] is False for check in checks):
+                outcome = 'failed'
+            elif any(check['passed'] is None for check in checks):
+                outcome = 'inconclusive'
+            elif expected is None and schema is None and max_ms is None:
+                outcome = 'observed'
+            else:
+                outcome = 'passed'
             result = redact({'case_id':case_id or operation['id'],'variant':self.identity,'url':url,'method':method,
                 'status':response.status,'duration_ms':elapsed,'max_ms':max_ms,
-                'passed':all(c['passed'] for c in checks),'checks':checks,'response_headers':response.headers,
+                'passed':None if outcome=='inconclusive' else outcome!='failed','outcome':outcome,
+                'test_category':test_category,'expected_statuses':expected,'expectation_note':expectation_note,
+                'checks':checks,'response_headers':response.headers,'diagnostic_ids':self.diagnostic_ids(),
                 'body_preview':(json.dumps(parsed) if parsed is not None else payload[:4000].decode('utf-8',errors='replace'))[:4000],
                 'body_bytes':len(payload),'preview_truncated':len(payload)>4000,'source':'Playwright APIRequestContext',
                 'expectation_source':source,'operation_id':operation['id'],'action_id':self.action_id,'response_schema':schema},self.secrets)
             self.run['api_results'].append(result)
-            operation.update(tested=True,unexplored=False,failed=operation['failed'] or not result['passed'])
+            operation.update(tested=True,unexplored=False,failed=operation['failed'] or result['passed'] is False)
             return result
         finally:
             if response is not None:

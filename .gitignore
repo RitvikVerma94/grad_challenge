@@ -12,3 +12,8 @@ data/zap_mcp_fix/*
 .streamlit/secrets.toml
 .oci/
 *.pem
+frontend/node_modules/
+frontend/dist/
+frontend/.npm-cache/
+frontend/.env.local
+frontend/.env.*.local
